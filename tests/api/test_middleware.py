@@ -387,6 +387,83 @@ class TestAccessLogMiddleware:
         assert kwargs["game_id"] is None
 
     @pytest.mark.asyncio
+    async def test_logs_auth_identity_fields_from_request_state(self):
+        """Test that middleware logs who authenticated and with which key."""
+        app = FastAPI()
+        mock_logger = Mock()
+
+        app.add_middleware(AccessLogMiddleware, logger=mock_logger)
+
+        @app.get("/test")
+        async def test_route(request: Request):
+            request.state.auth_type = "admin"
+            request.state.user_id = "usr_123"
+            request.state.api_key_id = "key_456"
+            request.state.api_key_prefix = "ldr_abcdefghij"
+            return JSONResponse({"ok": True})
+
+        async with AsyncClient(
+            transport=ASGITransport(app=app),
+            base_url="http://testserver",
+        ) as client:
+            await client.get("/test")
+
+        kwargs = mock_logger.info.call_args[1]
+        assert kwargs["auth_type"] == "admin"
+        assert kwargs["user_id"] == "usr_123"
+        assert kwargs["api_key_id"] == "key_456"
+        assert kwargs["api_key_prefix"] == "ldr_abcdefghij"
+        assert kwargs["auth_failure"] is None
+
+    @pytest.mark.asyncio
+    async def test_logs_auth_failure_when_dependency_rejects(self):
+        """Test that state set before an HTTPException still reaches the access log."""
+        app = FastAPI()
+        mock_logger = Mock()
+
+        app.add_middleware(AccessLogMiddleware, logger=mock_logger)
+
+        @app.get("/test")
+        async def test_route(request: Request):
+            request.state.auth_failure = "PREFIX_NOT_FOUND"
+            request.state.api_key_prefix = "ldr_abcdefghij"
+            raise HTTPException(status_code=401, detail="Invalid or expired API key")
+
+        async with AsyncClient(
+            transport=ASGITransport(app=app),
+            base_url="http://testserver",
+        ) as client:
+            await client.get("/test")
+
+        kwargs = mock_logger.warning.call_args[1]
+        assert kwargs["status_code"] == 401
+        assert kwargs["auth_failure"] == "PREFIX_NOT_FOUND"
+        assert kwargs["api_key_prefix"] == "ldr_abcdefghij"
+        assert kwargs["user_id"] is None
+
+    @pytest.mark.asyncio
+    async def test_logs_none_for_auth_fields_when_state_not_set(self):
+        """Test that unauthenticated routes log None for every auth field."""
+        app = FastAPI()
+        mock_logger = Mock()
+
+        app.add_middleware(AccessLogMiddleware, logger=mock_logger)
+
+        @app.get("/test")
+        async def test_route():
+            return JSONResponse({"ok": True})
+
+        async with AsyncClient(
+            transport=ASGITransport(app=app),
+            base_url="http://testserver",
+        ) as client:
+            await client.get("/test")
+
+        kwargs = mock_logger.info.call_args[1]
+        for field in ("auth_type", "user_id", "api_key_id", "api_key_prefix", "auth_failure"):
+            assert kwargs[field] is None
+
+    @pytest.mark.asyncio
     async def test_leadr_client_malformed_does_not_crash(self):
         """Test that malformed LEADR-Client header does not crash the middleware."""
         app = FastAPI()

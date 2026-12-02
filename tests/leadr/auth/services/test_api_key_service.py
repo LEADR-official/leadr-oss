@@ -6,14 +6,50 @@ from uuid import uuid4
 
 import pytest
 
-from leadr.accounts.domain.user import User
-from leadr.auth.domain.api_key import APIKey, APIKeyStatus
+from leadr.accounts.domain.account import AccountStatus
+from leadr.accounts.domain.user import User, UserStatus
+from leadr.auth.domain.api_key import (
+    APIKey,
+    APIKeyAuthenticationError,
+    APIKeyRejectReason,
+    APIKeyStatus,
+)
 from leadr.auth.services.api_key_crypto import hash_api_key
 from leadr.auth.services.api_key_service import APIKeyService
 from leadr.common.domain.exceptions import EntityNotFoundError
 from leadr.common.domain.ids import AccountID, APIKeyID, UserID
 from leadr.common.domain.pagination_result import PaginatedResult
 from leadr.config import settings
+
+VALID_PLAIN_KEY = "ldr_valid_key_for_testing"
+
+
+def _make_key_and_user(
+    key_hash: str | None = None,
+    status: APIKeyStatus = APIKeyStatus.ACTIVE,
+    expires_at: datetime | None = None,
+    user_status: UserStatus = UserStatus.ACTIVE,
+) -> tuple[APIKey, User]:
+    """Build a matching APIKey and User pair for validation tests."""
+    account_id = AccountID(uuid4())
+    user_id = UserID(uuid4())
+    api_key = APIKey(
+        account_id=account_id,
+        user_id=user_id,
+        name="Test Key",
+        key_hash=key_hash or hash_api_key(VALID_PLAIN_KEY, settings.API_KEY_SECRET),
+        key_prefix=VALID_PLAIN_KEY[:14],
+        status=status,
+        expires_at=expires_at,
+    )
+    user = User(
+        id=user_id,
+        account_id=account_id,
+        email="test@example.com",
+        display_name="Test User",
+        status=user_status,
+    )
+    return api_key, user
 
 
 @pytest.fixture
@@ -496,142 +532,123 @@ class TestAPIKeyService:
 
     async def test_validate_api_key_with_user_returns_both_entities(self, service):
         """Test that validate_api_key_with_user returns both APIKey and User."""
-        account_id = AccountID(uuid4())
-        user_id = UserID(uuid4())
-        plain_key = "ldr_valid_key_for_testing"
-        key_hash = hash_api_key(plain_key, settings.API_KEY_SECRET)
-
-        api_key = APIKey(
-            account_id=account_id,
-            user_id=user_id,
-            name="Test Key",
-            key_hash=key_hash,
-            key_prefix=plain_key[:14],
-            status=APIKeyStatus.ACTIVE,
+        api_key, user = _make_key_and_user()
+        service.repository.get_by_prefix_with_user = AsyncMock(
+            return_value=(api_key, user, AccountStatus.ACTIVE)
         )
 
-        user = User(
-            id=user_id,
-            account_id=account_id,
-            email="test@example.com",
-            display_name="Test User",
-        )
+        returned_key, returned_user = await service.validate_api_key_with_user(VALID_PLAIN_KEY)
 
-        # Mock repository method
-        service.repository.get_by_prefix_with_user = AsyncMock(return_value=(api_key, user))
-
-        result = await service.validate_api_key_with_user(plain_key)
-
-        assert result is not None
-        returned_key, returned_user = result
         assert returned_key.id == api_key.id
-        assert returned_user.id == user_id
+        assert returned_user.id == user.id
         assert returned_user.email == "test@example.com"
 
-    async def test_validate_api_key_with_user_returns_none_for_invalid_key(self, service):
-        """Test that validate_api_key_with_user returns None for invalid key."""
-        # Mock repository method to return None (key not found)
+    async def test_validate_api_key_with_user_rejects_unknown_prefix(self, service):
+        """Test that an unknown prefix raises PREFIX_NOT_FOUND."""
         service.repository.get_by_prefix_with_user = AsyncMock(return_value=None)
 
-        result = await service.validate_api_key_with_user("ldr_invalid_key")
+        with pytest.raises(APIKeyAuthenticationError) as exc_info:
+            await service.validate_api_key_with_user("ldr_invalid_key")
 
-        assert result is None
+        assert exc_info.value.reason == APIKeyRejectReason.PREFIX_NOT_FOUND
 
-    async def test_validate_api_key_with_user_returns_none_for_short_key(self, service):
-        """Test that validate_api_key_with_user returns None for short key."""
-        result = await service.validate_api_key_with_user("ldr_short")
+    async def test_validate_api_key_with_user_rejects_short_key(self, service):
+        """Test that a key shorter than the lookup prefix raises KEY_TOO_SHORT."""
+        with pytest.raises(APIKeyAuthenticationError) as exc_info:
+            await service.validate_api_key_with_user("ldr_short")
 
-        assert result is None
+        assert exc_info.value.reason == APIKeyRejectReason.KEY_TOO_SHORT
 
-    async def test_validate_api_key_with_user_returns_none_for_wrong_hash(self, service):
-        """Test that validate_api_key_with_user returns None when hash doesn't match."""
-        account_id = AccountID(uuid4())
-        user_id = UserID(uuid4())
-        plain_key = "ldr_valid_key_for_testing"
-        # Use wrong hash
-        wrong_hash = hash_api_key("different_key", settings.API_KEY_SECRET)
-
-        api_key = APIKey(
-            account_id=account_id,
-            user_id=user_id,
-            name="Test Key",
-            key_hash=wrong_hash,
-            key_prefix=plain_key[:14],
-            status=APIKeyStatus.ACTIVE,
+    async def test_validate_api_key_with_user_rejects_wrong_hash(self, service):
+        """Test that a hash mismatch raises HASH_MISMATCH."""
+        api_key, user = _make_key_and_user(
+            key_hash=hash_api_key("different_key", settings.API_KEY_SECRET)
+        )
+        service.repository.get_by_prefix_with_user = AsyncMock(
+            return_value=(api_key, user, AccountStatus.ACTIVE)
         )
 
-        user = User(
-            id=user_id,
-            account_id=account_id,
-            email="test@example.com",
-            display_name="Test User",
+        with pytest.raises(APIKeyAuthenticationError) as exc_info:
+            await service.validate_api_key_with_user(VALID_PLAIN_KEY)
+
+        assert exc_info.value.reason == APIKeyRejectReason.HASH_MISMATCH
+
+    async def test_validate_api_key_with_user_rejects_revoked_key(self, service):
+        """Test that a revoked key raises KEY_REVOKED."""
+        api_key, user = _make_key_and_user(status=APIKeyStatus.REVOKED)
+        service.repository.get_by_prefix_with_user = AsyncMock(
+            return_value=(api_key, user, AccountStatus.ACTIVE)
         )
 
-        service.repository.get_by_prefix_with_user = AsyncMock(return_value=(api_key, user))
+        with pytest.raises(APIKeyAuthenticationError) as exc_info:
+            await service.validate_api_key_with_user(VALID_PLAIN_KEY)
 
-        result = await service.validate_api_key_with_user(plain_key)
+        assert exc_info.value.reason == APIKeyRejectReason.KEY_REVOKED
 
-        assert result is None
-
-    async def test_validate_api_key_with_user_returns_none_for_revoked_key(self, service):
-        """Test that validate_api_key_with_user returns None for revoked key."""
-        account_id = AccountID(uuid4())
-        user_id = UserID(uuid4())
-        plain_key = "ldr_valid_key_for_testing"
-        key_hash = hash_api_key(plain_key, settings.API_KEY_SECRET)
-
-        api_key = APIKey(
-            account_id=account_id,
-            user_id=user_id,
-            name="Test Key",
-            key_hash=key_hash,
-            key_prefix=plain_key[:14],
-            status=APIKeyStatus.REVOKED,
+    async def test_validate_api_key_with_user_rejects_expired_key(self, service):
+        """Test that an expired key raises KEY_EXPIRED."""
+        api_key, user = _make_key_and_user(expires_at=datetime.now(UTC) - timedelta(days=1))
+        service.repository.get_by_prefix_with_user = AsyncMock(
+            return_value=(api_key, user, AccountStatus.ACTIVE)
         )
 
-        user = User(
-            id=user_id,
-            account_id=account_id,
-            email="test@example.com",
-            display_name="Test User",
+        with pytest.raises(APIKeyAuthenticationError) as exc_info:
+            await service.validate_api_key_with_user(VALID_PLAIN_KEY)
+
+        assert exc_info.value.reason == APIKeyRejectReason.KEY_EXPIRED
+
+    async def test_validate_api_key_with_user_rejects_suspended_user(self, service):
+        """Test that a valid key belonging to a suspended user raises USER_SUSPENDED."""
+        api_key, user = _make_key_and_user(user_status=UserStatus.SUSPENDED)
+        service.repository.get_by_prefix_with_user = AsyncMock(
+            return_value=(api_key, user, AccountStatus.ACTIVE)
         )
 
-        service.repository.get_by_prefix_with_user = AsyncMock(return_value=(api_key, user))
+        with pytest.raises(APIKeyAuthenticationError) as exc_info:
+            await service.validate_api_key_with_user(VALID_PLAIN_KEY)
 
-        result = await service.validate_api_key_with_user(plain_key)
+        assert exc_info.value.reason == APIKeyRejectReason.USER_SUSPENDED
 
-        assert result is None
-
-    async def test_validate_api_key_with_user_returns_none_for_expired_key(self, service):
-        """Test that validate_api_key_with_user returns None for expired key."""
-        account_id = AccountID(uuid4())
-        user_id = UserID(uuid4())
-        plain_key = "ldr_valid_key_for_testing"
-        key_hash = hash_api_key(plain_key, settings.API_KEY_SECRET)
-        expired_time = datetime.now(UTC) - timedelta(days=1)
-
-        api_key = APIKey(
-            account_id=account_id,
-            user_id=user_id,
-            name="Test Key",
-            key_hash=key_hash,
-            key_prefix=plain_key[:14],
-            status=APIKeyStatus.ACTIVE,
-            expires_at=expired_time,
+    async def test_validate_api_key_with_user_rejects_suspended_account(self, service):
+        """Test that a valid key on a suspended account raises ACCOUNT_SUSPENDED."""
+        api_key, user = _make_key_and_user()
+        service.repository.get_by_prefix_with_user = AsyncMock(
+            return_value=(api_key, user, AccountStatus.SUSPENDED)
         )
 
-        user = User(
-            id=user_id,
-            account_id=account_id,
-            email="test@example.com",
-            display_name="Test User",
+        with pytest.raises(APIKeyAuthenticationError) as exc_info:
+            await service.validate_api_key_with_user(VALID_PLAIN_KEY)
+
+        assert exc_info.value.reason == APIKeyRejectReason.ACCOUNT_SUSPENDED
+
+    async def test_validate_api_key_with_user_allows_invited_user(self, service):
+        """Test that invited users are not blocked by the status check."""
+        api_key, user = _make_key_and_user(user_status=UserStatus.INVITED)
+        service.repository.get_by_prefix_with_user = AsyncMock(
+            return_value=(api_key, user, AccountStatus.ACTIVE)
         )
 
-        service.repository.get_by_prefix_with_user = AsyncMock(return_value=(api_key, user))
+        _, returned_user = await service.validate_api_key_with_user(VALID_PLAIN_KEY)
 
-        result = await service.validate_api_key_with_user(plain_key)
+        assert returned_user.status == UserStatus.INVITED
 
-        assert result is None
+    async def test_validate_api_key_with_user_checks_hash_before_status(self, service):
+        """Test that a wrong key for a suspended account reports HASH_MISMATCH.
+
+        Suspension must only be revealed to callers holding the genuine key.
+        """
+        api_key, user = _make_key_and_user(
+            key_hash=hash_api_key("different_key", settings.API_KEY_SECRET),
+            user_status=UserStatus.SUSPENDED,
+        )
+        service.repository.get_by_prefix_with_user = AsyncMock(
+            return_value=(api_key, user, AccountStatus.SUSPENDED)
+        )
+
+        with pytest.raises(APIKeyAuthenticationError) as exc_info:
+            await service.validate_api_key_with_user(VALID_PLAIN_KEY)
+
+        assert exc_info.value.reason == APIKeyRejectReason.HASH_MISMATCH
 
 
 class TestAPIKeyServiceShouldUpdateUsage:

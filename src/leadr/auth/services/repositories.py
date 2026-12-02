@@ -7,7 +7,8 @@ from typing import Any
 
 from sqlalchemy import delete, select
 
-from leadr.accounts.adapters.orm import UserORM
+from leadr.accounts.adapters.orm import AccountORM, UserORM
+from leadr.accounts.domain.account import AccountStatus
 from leadr.accounts.domain.user import User, UserStatus
 from leadr.auth.adapters.orm import (
     APIKeyORM,
@@ -88,31 +89,36 @@ class APIKeyRepository(BaseRepository[APIKey, APIKeyORM]):
         """Get API key by prefix, returns None if not found or soft-deleted."""
         return await self._get_by_field("key_prefix", key_prefix)
 
-    async def get_by_prefix_with_user(self, key_prefix: str) -> tuple[APIKey, User] | None:
-        """Get API key and associated user in a single query.
+    async def get_by_prefix_with_user(
+        self, key_prefix: str
+    ) -> tuple[APIKey, User, AccountStatus] | None:
+        """Get API key, its user and its account's status in a single query.
 
-        This method performs a JOIN between api_keys and users tables to retrieve
-        both entities in one database round-trip, reducing auth latency.
+        This method JOINs api_keys, users and accounts to retrieve everything
+        auth needs in one database round-trip, reducing auth latency.
 
         Args:
             key_prefix: The API key prefix to search for.
 
         Returns:
-            A tuple of (APIKey, User) if found and neither soft-deleted, None otherwise.
+            A tuple of (APIKey, User, AccountStatus) if found and none of the key,
+            user or account is soft-deleted, None otherwise.
         """
         stmt = (
-            select(APIKeyORM, UserORM)
+            select(APIKeyORM, UserORM, AccountORM.status)
             .join(UserORM, APIKeyORM.user_id == UserORM.id)
+            .join(AccountORM, APIKeyORM.account_id == AccountORM.id)
             .where(APIKeyORM.key_prefix == key_prefix)
             .where(APIKeyORM.deleted_at.is_(None))
             .where(UserORM.deleted_at.is_(None))
+            .where(AccountORM.deleted_at.is_(None))
         )
         result = await self.session.execute(stmt)
         row = result.one_or_none()
         if row is None:
             return None
 
-        api_key_orm, user_orm = row
+        api_key_orm, user_orm, account_status_orm = row
         api_key = self._to_domain(api_key_orm)
         user = User(
             id=UserID(user_orm.id),
@@ -126,7 +132,7 @@ class APIKeyRepository(BaseRepository[APIKey, APIKeyORM]):
             updated_at=user_orm.updated_at,
             deleted_at=user_orm.deleted_at,
         )
-        return api_key, user
+        return api_key, user, AccountStatus(account_status_orm.value)
 
     async def filter(
         self,

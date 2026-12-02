@@ -7,6 +7,7 @@ from httpx import AsyncClient
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from leadr.accounts.domain.account import Account, AccountStatus
+from leadr.accounts.domain.user import User
 from leadr.accounts.services.repositories import AccountRepository
 from leadr.accounts.services.user_service import UserService
 from leadr.auth.services.api_key_service import APIKeyService
@@ -144,3 +145,98 @@ class TestAPIAuthentication:
 
         response = await client.get("/api-keys", params={"account_id": str(account_id)})
         assert response.status_code == 401
+
+
+async def _create_owner_with_key(db_session: AsyncSession) -> tuple[Account, User, str]:
+    """Create a regular (non-superadmin) account owner and return their plain API key."""
+    account_id = AccountID()
+    account = await AccountRepository(db_session).create(
+        Account(
+            id=account_id,
+            name="Suspendable Account",
+            slug=f"suspendable-{str(account_id.uuid)[:8]}",
+            status=AccountStatus.ACTIVE,
+        )
+    )
+    user = await UserService(db_session).create_user(
+        account_id=account_id,
+        email=f"owner-{str(account_id.uuid)[:8]}@example.com",
+        display_name="Owner",
+    )
+    _, plain_key = await APIKeyService(db_session).create_api_key(
+        account_id=account_id,
+        user_id=user.id,
+        name="Owner Key",
+        expires_at=None,
+    )
+    return account, user, plain_key
+
+
+@pytest.mark.asyncio
+class TestSuspensionBlocksAPIKeys:
+    """Suspending an account or user must cut off its API keys immediately."""
+
+    async def test_suspended_account_key_gets_403_until_reactivated(
+        self, client: AsyncClient, db_session: AsyncSession, test_api_key: str
+    ):
+        """Test that an account's keys stop working while the account is suspended."""
+        account, _, owner_key = await _create_owner_with_key(db_session)
+        superadmin = {"leadr-api-key": test_api_key}
+        owner = {"leadr-api-key": owner_key}
+
+        assert (await client.get("/accounts", headers=owner)).status_code == 200
+
+        response = await client.patch(
+            f"/accounts/{account.id}", json={"status": "suspended"}, headers=superadmin
+        )
+        assert response.status_code == 200
+
+        response = await client.get("/accounts", headers=owner)
+        assert response.status_code == 403
+        assert response.json()["error"] == "Account suspended"
+
+        response = await client.patch(
+            f"/accounts/{account.id}", json={"status": "active"}, headers=superadmin
+        )
+        assert response.status_code == 200
+        assert (await client.get("/accounts", headers=owner)).status_code == 200
+
+    async def test_suspended_user_key_gets_403_until_reactivated(
+        self, client: AsyncClient, db_session: AsyncSession, test_api_key: str
+    ):
+        """Test that a user's keys stop working while the user is suspended."""
+        _, user, owner_key = await _create_owner_with_key(db_session)
+        superadmin = {"leadr-api-key": test_api_key}
+        owner = {"leadr-api-key": owner_key}
+
+        response = await client.patch(
+            f"/users/{user.id}", json={"status": "suspended"}, headers=superadmin
+        )
+        assert response.status_code == 200
+
+        response = await client.get("/accounts", headers=owner)
+        assert response.status_code == 403
+        assert response.json()["error"] == "User suspended"
+
+        response = await client.patch(
+            f"/users/{user.id}", json={"status": "active"}, headers=superadmin
+        )
+        assert response.status_code == 200
+        assert (await client.get("/accounts", headers=owner)).status_code == 200
+
+    async def test_wrong_key_for_suspended_account_still_gets_generic_401(
+        self, client: AsyncClient, db_session: AsyncSession, test_api_key: str
+    ):
+        """Test that suspension is not revealed to callers without the genuine key."""
+        account, _, owner_key = await _create_owner_with_key(db_session)
+        await client.patch(
+            f"/accounts/{account.id}",
+            json={"status": "suspended"},
+            headers={"leadr-api-key": test_api_key},
+        )
+        forged = owner_key[:14] + "x" * (len(owner_key) - 14)
+
+        response = await client.get("/accounts", headers={"leadr-api-key": forged})
+
+        assert response.status_code == 401
+        assert response.json()["error"] == "Invalid or expired API key"

@@ -91,6 +91,11 @@ class AccessLogMiddleware(BaseHTTPMiddleware):
             "client_fingerprint": getattr(request.state, "client_fingerprint", None),
             "reject_reason": getattr(request.state, "reject_reason", None),
             "reject_detail": getattr(request.state, "reject_detail", None),
+            "auth_type": getattr(request.state, "auth_type", None),
+            "user_id": getattr(request.state, "user_id", None),
+            "api_key_id": getattr(request.state, "api_key_id", None),
+            "api_key_prefix": getattr(request.state, "api_key_prefix", None),
+            "auth_failure": getattr(request.state, "auth_failure", None),
             "leadr_client": _sanitise_header(request.headers.get("leadr-client")),
             "user_agent": _sanitise_header(request.headers.get("user-agent")),
         }

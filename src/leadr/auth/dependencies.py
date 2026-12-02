@@ -9,8 +9,9 @@ from fastapi import BackgroundTasks, Depends, Header, HTTPException, Query, Requ
 
 from leadr.accounts.domain.user import User
 from leadr.accounts.services.dependencies import UserServiceDep
-from leadr.auth.domain.api_key import APIKey
+from leadr.auth.domain.api_key import APIKey, APIKeyAuthenticationError, APIKeyRejectReason
 from leadr.auth.domain.identity import Identity
+from leadr.auth.services.api_key_crypto import API_KEY_LOOKUP_PREFIX_LENGTH, API_KEY_PREFIX
 from leadr.auth.services.dependencies import (
     APIKeyServiceDep,
     IdentityServiceDep,
@@ -21,6 +22,12 @@ from leadr.common.domain.ids import AccountID, GameID
 from leadr.config import settings
 
 logger = logging.getLogger(__name__)
+
+# Rejections where the caller held the genuine key, so an explicit 403 leaks nothing.
+_SUSPENDED_DETAILS: dict[APIKeyRejectReason, str] = {
+    APIKeyRejectReason.USER_SUSPENDED: "User suspended",
+    APIKeyRejectReason.ACCOUNT_SUSPENDED: "Account suspended",
+}
 
 
 @dataclass(frozen=True)
@@ -326,6 +333,7 @@ class AuthContextDependency:
                 )
             if not api_key:
                 logger.debug("Request requires admin API key auth but none was provided.")
+                request.state.auth_failure = APIKeyRejectReason.NO_API_KEY
                 raise HTTPException(
                     status_code=401,
                     detail="API key required",
@@ -337,6 +345,10 @@ class AuthContextDependency:
                 request=request,
                 background_tasks=background_tasks,
             )
+            request.state.auth_type = "admin"
+            request.state.user_id = str(auth_context.user.id)
+            request.state.api_key_id = str(auth_context.api_key.id)
+            request.state.api_key_prefix = auth_context.api_key.key_prefix
 
             # Check superadmin requirement
             if self.require_superadmin and not auth_context.is_superadmin:
@@ -378,6 +390,7 @@ class AuthContextDependency:
                 nonce_service=nonce_service,
                 leadr_client_nonce=leadr_client_nonce,
             )
+            request.state.auth_type = "client"
             request.state.account_id = str(client_ctx.account_id)
             request.state.game_id = str(client_ctx.game_id)
             request.state.client_fingerprint = str(client_ctx.identity.external_key)
@@ -413,17 +426,24 @@ class AuthContextDependency:
 
         Raises:
             HTTPException: 401 if API key is invalid or user not found.
+            HTTPException: 403 if the key's user or account is suspended.
         """
         # Validate API key and fetch user in a single JOIN query
-        result = await api_key_service.validate_api_key_with_user(api_key)
-
-        if result is None:
+        try:
+            validated_key, user = await api_key_service.validate_api_key_with_user(api_key)
+        except APIKeyAuthenticationError as e:
+            request.state.auth_failure = e.reason
+            # Only record values shaped like LEADR keys; the 14-char lookup prefix
+            # is not secret, but an arbitrary pasted value might be.
+            if api_key.startswith(API_KEY_PREFIX):
+                request.state.api_key_prefix = api_key[:API_KEY_LOOKUP_PREFIX_LENGTH]
+            suspended_detail = _SUSPENDED_DETAILS.get(e.reason)
+            if suspended_detail is not None:
+                raise HTTPException(status_code=403, detail=suspended_detail) from None
             raise HTTPException(
                 status_code=401,
                 detail="Invalid or expired API key",
-            )
-
-        validated_key, user = result
+            ) from None
 
         # Schedule background update of last_used_at if stale
         if api_key_service.should_update_usage(validated_key):

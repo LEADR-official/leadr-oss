@@ -1,10 +1,11 @@
 """API Key domain model."""
 
 from datetime import UTC, datetime
-from enum import Enum
+from enum import Enum, StrEnum
 
 from pydantic import Field, field_validator
 
+from leadr.common.domain.exceptions import DomainError
 from leadr.common.domain.ids import AccountID, APIKeyID, UserID
 from leadr.common.domain.models import Entity
 
@@ -14,6 +15,35 @@ class APIKeyStatus(Enum):
 
     ACTIVE = "active"
     REVOKED = "revoked"
+
+
+class APIKeyRejectReason(StrEnum):
+    """Why an API key failed authentication.
+
+    Recorded in access logs for forensics. Never returned to the client, which
+    only sees a generic 401 (or 403 for suspension).
+    """
+
+    NO_API_KEY = "NO_API_KEY"
+    KEY_TOO_SHORT = "KEY_TOO_SHORT"
+    PREFIX_NOT_FOUND = "PREFIX_NOT_FOUND"
+    HASH_MISMATCH = "HASH_MISMATCH"
+    KEY_REVOKED = "KEY_REVOKED"
+    KEY_EXPIRED = "KEY_EXPIRED"
+    USER_SUSPENDED = "USER_SUSPENDED"
+    ACCOUNT_SUSPENDED = "ACCOUNT_SUSPENDED"
+
+
+class APIKeyAuthenticationError(DomainError):
+    """Raised when an API key cannot be used to authenticate.
+
+    Args:
+        reason: The specific reason the key was rejected.
+    """
+
+    def __init__(self, reason: APIKeyRejectReason) -> None:
+        self.reason = reason
+        super().__init__(f"API key rejected: {reason}")
 
 
 class APIKey(Entity):
@@ -69,7 +99,19 @@ class APIKey(Entity):
         Returns:
             True if the key can be used for authentication.
         """
-        return self.status == APIKeyStatus.ACTIVE and not self.is_expired()
+        return self.invalid_reason() is None
+
+    def invalid_reason(self) -> APIKeyRejectReason | None:
+        """Explain why the key cannot be used, if it cannot.
+
+        Returns:
+            KEY_REVOKED or KEY_EXPIRED when unusable (revocation wins), else None.
+        """
+        if self.status != APIKeyStatus.ACTIVE:
+            return APIKeyRejectReason.KEY_REVOKED
+        if self.is_expired():
+            return APIKeyRejectReason.KEY_EXPIRED
+        return None
 
     def record_usage(self, used_at: datetime) -> None:
         """Record that the API key was used.

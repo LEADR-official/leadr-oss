@@ -6,7 +6,12 @@ from uuid import UUID, uuid4
 import pytest
 from pydantic import ValidationError
 
-from leadr.auth.domain.api_key import APIKey, APIKeyStatus
+from leadr.auth.domain.api_key import (
+    APIKey,
+    APIKeyAuthenticationError,
+    APIKeyRejectReason,
+    APIKeyStatus,
+)
 from leadr.common.domain.ids import AccountID, APIKeyID, UserID
 
 
@@ -485,3 +490,54 @@ class TestAPIKey:
         )
 
         assert api_key.account_id == account_id
+
+
+def _key(**overrides: object) -> APIKey:
+    fields: dict[str, object] = {
+        "account_id": AccountID(uuid4()),
+        "user_id": UserID(uuid4()),
+        "name": "Test Key",
+        "key_hash": "hash",
+        "key_prefix": "ldr_abc",
+    }
+    fields.update(overrides)
+    return APIKey(**fields)  # type: ignore[arg-type]
+
+
+class TestAPIKeyInvalidReason:
+    """Test suite for APIKey.invalid_reason()."""
+
+    def test_active_unexpired_key_has_no_reason(self):
+        """Test that a usable key reports no invalid reason."""
+        assert _key().invalid_reason() is None
+
+    def test_revoked_key_reports_revoked(self):
+        """Test that a revoked key reports KEY_REVOKED."""
+        assert _key(status=APIKeyStatus.REVOKED).invalid_reason() == APIKeyRejectReason.KEY_REVOKED
+
+    def test_expired_key_reports_expired(self):
+        """Test that an expired key reports KEY_EXPIRED."""
+        key = _key(expires_at=datetime.now(UTC) - timedelta(minutes=1))
+        assert key.invalid_reason() == APIKeyRejectReason.KEY_EXPIRED
+
+    def test_revoked_takes_precedence_over_expired(self):
+        """Test that a key both revoked and expired reports KEY_REVOKED."""
+        key = _key(
+            status=APIKeyStatus.REVOKED,
+            expires_at=datetime.now(UTC) - timedelta(minutes=1),
+        )
+        assert key.invalid_reason() == APIKeyRejectReason.KEY_REVOKED
+
+
+class TestAPIKeyAuthenticationError:
+    """Test suite for APIKeyAuthenticationError."""
+
+    def test_carries_reason(self):
+        """Test that the error exposes its reject reason."""
+        err = APIKeyAuthenticationError(APIKeyRejectReason.HASH_MISMATCH)
+        assert err.reason == APIKeyRejectReason.HASH_MISMATCH
+        assert "HASH_MISMATCH" in err.message
+
+    def test_reject_reason_values_are_stable_strings(self):
+        """Test that reject reasons serialise to their names for logging."""
+        assert str(APIKeyRejectReason.PREFIX_NOT_FOUND) == "PREFIX_NOT_FOUND"

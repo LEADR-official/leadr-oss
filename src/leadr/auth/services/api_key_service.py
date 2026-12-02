@@ -4,9 +4,20 @@ from datetime import UTC, datetime
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from leadr.accounts.domain.user import User
-from leadr.auth.domain.api_key import APIKey, APIKeyStatus
-from leadr.auth.services.api_key_crypto import generate_api_key, hash_api_key, verify_api_key
+from leadr.accounts.domain.account import AccountStatus
+from leadr.accounts.domain.user import User, UserStatus
+from leadr.auth.domain.api_key import (
+    APIKey,
+    APIKeyAuthenticationError,
+    APIKeyRejectReason,
+    APIKeyStatus,
+)
+from leadr.auth.services.api_key_crypto import (
+    API_KEY_LOOKUP_PREFIX_LENGTH,
+    generate_api_key,
+    hash_api_key,
+    verify_api_key,
+)
 from leadr.auth.services.repositories import APIKeyRepository
 from leadr.common.api.pagination import PaginationParams
 from leadr.common.domain.exceptions import EntityNotFoundError
@@ -188,17 +199,20 @@ class APIKeyService(BaseService[APIKey, APIKeyRepository]):
 
         return api_key
 
-    async def validate_api_key_with_user(self, plain_key: str) -> tuple[APIKey, User] | None:
+    async def validate_api_key_with_user(self, plain_key: str) -> tuple[APIKey, User]:
         """Validate an API key and return both the key and associated user.
 
-        This method performs a single JOIN query to retrieve both the API key
-        and user in one database round-trip, reducing auth latency.
+        This method performs a single JOIN query to retrieve the API key, its
+        user and its account status in one database round-trip.
 
-        Performs the following checks:
-        1. Extracts prefix and looks up key + user in database via JOIN
+        Performs the following checks, in order:
+        1. Extracts prefix and looks up key + user + account status via JOIN
         2. Verifies the hash matches
-        3. Checks if key is active (not revoked)
-        4. Checks if key is not expired
+        3. Checks the key is active (not revoked) and not expired
+        4. Checks neither the user nor the account is suspended
+
+        Status checks run only after the hash matches, so suspension is never
+        revealed to a caller who doesn't hold the genuine key.
 
         Note: This method does NOT update last_used_at. The caller should check
         should_update_usage() and schedule record_usage_async() via background task
@@ -208,36 +222,34 @@ class APIKeyService(BaseService[APIKey, APIKeyRepository]):
             plain_key: The plain API key string to validate.
 
         Returns:
-            A tuple of (APIKey, User) if valid, None otherwise.
+            A tuple of (APIKey, User).
 
-        Example:
-            >>> result = await service.validate_api_key_with_user("ldr_abc123...")
-            >>> if result:
-            ...     api_key, user = result
-            ...     print(f"Valid key for user {user.email}")
-            ... else:
-            ...     print("Invalid or expired key")
+        Raises:
+            APIKeyAuthenticationError: With the specific reject reason.
         """
-        # Extract prefix for lookup
-        if len(plain_key) < 14:
-            return None
+        if len(plain_key) < API_KEY_LOOKUP_PREFIX_LENGTH:
+            raise APIKeyAuthenticationError(APIKeyRejectReason.KEY_TOO_SHORT)
 
-        key_prefix = plain_key[:14]
+        key_prefix = plain_key[:API_KEY_LOOKUP_PREFIX_LENGTH]
 
-        # Look up key and user by prefix in single query
         result = await self.repository.get_by_prefix_with_user(key_prefix)
         if not result:
-            return None
+            raise APIKeyAuthenticationError(APIKeyRejectReason.PREFIX_NOT_FOUND)
 
-        api_key, user = result
+        api_key, user, account_status = result
 
-        # Verify hash matches
         if not verify_api_key(plain_key, api_key.key_hash, settings.API_KEY_SECRET):
-            return None
+            raise APIKeyAuthenticationError(APIKeyRejectReason.HASH_MISMATCH)
 
-        # Check if key is valid (active and not expired)
-        if not api_key.is_valid():
-            return None
+        invalid_reason = api_key.invalid_reason()
+        if invalid_reason is not None:
+            raise APIKeyAuthenticationError(invalid_reason)
+
+        if user.status == UserStatus.SUSPENDED:
+            raise APIKeyAuthenticationError(APIKeyRejectReason.USER_SUSPENDED)
+
+        if account_status == AccountStatus.SUSPENDED:
+            raise APIKeyAuthenticationError(APIKeyRejectReason.ACCOUNT_SUSPENDED)
 
         return api_key, user
 

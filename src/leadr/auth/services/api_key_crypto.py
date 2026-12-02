@@ -5,6 +5,7 @@ import secrets
 from base64 import urlsafe_b64encode
 
 API_KEY_PREFIX = "ldr_"
+API_KEY_LOOKUP_PREFIX_LENGTH = 14  # "ldr_" + 10 chars, stored unhashed for lookup
 API_KEY_BYTES = 32  # 256 bits of entropy
 
 

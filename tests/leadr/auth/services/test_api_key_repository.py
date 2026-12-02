@@ -613,7 +613,8 @@ class TestAPIKeyRepository:
         result = await api_key_repo.get_by_prefix_with_user("ldr_jointest1")
 
         assert result is not None
-        retrieved_key, retrieved_user = result
+        retrieved_key, retrieved_user, account_status = result
+        assert account_status == AccountStatus.ACTIVE
         assert retrieved_key.id == key_id
         assert retrieved_key.key_prefix == "ldr_jointest1"
         assert retrieved_user.id == user.id
@@ -668,5 +669,55 @@ class TestAPIKeyRepository:
         # Try to retrieve - should return None
         api_key_repo = APIKeyRepository(db_session)
         result = await api_key_repo.get_by_prefix_with_user(api_key.key_prefix)
+
+        assert result is None
+
+    async def _create_account_with_key(
+        self, db_session: AsyncSession, status: AccountStatus = AccountStatus.ACTIVE
+    ) -> tuple[Account, APIKey]:
+        """Create an account, owner user and API key for JOIN tests."""
+        account_id = AccountID(uuid4())
+        suffix = uuid4().hex[:8]
+        account = await AccountRepository(db_session).create(
+            Account(
+                id=account_id,
+                name="Join Corp",
+                slug=f"join-{suffix}",
+                status=status,
+            )
+        )
+        user = await UserService(db_session).create_user(
+            account_id=account_id,
+            email=f"join-{suffix}@example.com",
+            display_name="Join User",
+        )
+        api_key, _ = await APIKeyService(db_session).create_api_key(
+            account_id=account_id,
+            user_id=user.id,
+            name="Join Key",
+            expires_at=None,
+        )
+        return account, api_key
+
+    async def test_get_by_prefix_with_user_returns_suspended_account_status(
+        self, db_session: AsyncSession
+    ):
+        """Test that the JOIN returns the account's status so callers can reject it."""
+        _, api_key = await self._create_account_with_key(db_session, AccountStatus.SUSPENDED)
+
+        result = await APIKeyRepository(db_session).get_by_prefix_with_user(api_key.key_prefix)
+
+        assert result is not None
+        _, _, account_status = result
+        assert account_status == AccountStatus.SUSPENDED
+
+    async def test_get_by_prefix_with_user_excludes_soft_deleted_account(
+        self, db_session: AsyncSession
+    ):
+        """Test that keys belonging to a soft-deleted account are not returned."""
+        account, api_key = await self._create_account_with_key(db_session)
+        await AccountRepository(db_session).delete(account.id)
+
+        result = await APIKeyRepository(db_session).get_by_prefix_with_user(api_key.key_prefix)
 
         assert result is None
