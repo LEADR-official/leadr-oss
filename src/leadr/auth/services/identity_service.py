@@ -4,6 +4,7 @@ from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Any
 from uuid import UUID
 
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from leadr.auth.domain.identity import Identity, IdentityKind, IdentitySession
@@ -78,11 +79,7 @@ class IdentityService(BaseService[Identity, IdentityRepository]):
         )
 
         if existing:
-            # Update display name if provided and different
-            if display_name is not None and existing.display_name != display_name:
-                existing.update_display_name(display_name)
-                existing = await self.repository.update(existing)
-            return existing, False
+            return await self._apply_display_name(existing, display_name), False
 
         # Create new identity
         identity = Identity(
@@ -92,8 +89,29 @@ class IdentityService(BaseService[Identity, IdentityRepository]):
             external_key=external_key,
             display_name=display_name,
         )
-        identity = await self.repository.create(identity)
+        try:
+            identity = await self.repository.create(identity)
+        except IntegrityError:
+            # Race condition: a concurrent request created the identity between SELECT and
+            # INSERT. Roll back the failed transaction and return the identity that won.
+            await self.session.rollback()
+            existing = await self.repository.get_by_external_key(
+                account_id=account_id,
+                game_id=game_id,
+                kind=kind,
+                external_key=external_key,
+            )
+            if existing is None:
+                raise
+            return await self._apply_display_name(existing, display_name), False
         return identity, True
+
+    async def _apply_display_name(self, identity: Identity, display_name: str | None) -> Identity:
+        """Update an identity's display name if one is provided and differs."""
+        if display_name is not None and identity.display_name != display_name:
+            identity.update_display_name(display_name)
+            identity = await self.repository.update(identity)
+        return identity
 
     async def get_identity(self, identity_id: IdentityID | UUID) -> Identity | None:
         """Get an identity by its ID.
