@@ -14,14 +14,14 @@ from leadr.auth.domain.api_key import (
     APIKeyRejectReason,
     APIKeyStatus,
 )
-from leadr.auth.services.api_key_crypto import hash_api_key
+from leadr.auth.services.api_key_crypto import generate_api_key, hash_api_key
 from leadr.auth.services.api_key_service import APIKeyService
 from leadr.common.domain.exceptions import EntityNotFoundError
 from leadr.common.domain.ids import AccountID, APIKeyID, UserID
 from leadr.common.domain.pagination_result import PaginatedResult
 from leadr.config import settings
 
-VALID_PLAIN_KEY = "ldr_valid_key_for_testing"
+VALID_PLAIN_KEY = generate_api_key()
 
 
 def _make_key_and_user(
@@ -124,125 +124,6 @@ class TestAPIKeyService:
 
         assert api_key.expires_at == expires_at
         assert api_key.is_expired() is False
-
-    async def test_validate_api_key_success(self, service):
-        """Test validating a correct API key."""
-        account_id = AccountID(uuid4())
-        user_id = UserID(uuid4())
-
-        # Mock repository.create to return the entity as-is
-        service.repository.create = AsyncMock(side_effect=lambda e: e)
-
-        # Create API key to get a real plain_key and hash
-        api_key, plain_key = await service.create_api_key(
-            account_id=account_id,
-            user_id=user_id,
-            name="Test Key",
-        )
-
-        # Mock repository methods for validation
-        service.repository.get_by_prefix = AsyncMock(return_value=api_key)
-
-        # Validate the key
-        validated_key = await service.validate_api_key(plain_key)
-
-        assert validated_key is not None
-        assert validated_key.id == api_key.id
-        assert validated_key.account_id == account_id
-
-        # Verify repository.get_by_prefix was called
-        # Note: validate_api_key no longer updates last_used_at synchronously
-        # The caller is responsible for scheduling background updates
-        service.repository.get_by_prefix.assert_called_once_with(plain_key[:14])
-
-    async def test_validate_api_key_invalid_key(self, service):
-        """Test validating an invalid API key."""
-        # Mock repository.get_by_prefix to return None (key not found)
-        service.repository.get_by_prefix = AsyncMock(return_value=None)
-
-        # Try to validate a non-existent key
-        validated_key = await service.validate_api_key("ldr_invalid_key_12345678901234567890")
-
-        assert validated_key is None
-        service.repository.get_by_prefix.assert_called_once()
-
-    async def test_validate_api_key_wrong_hash(self, service):
-        """Test validating with wrong key value."""
-        account_id = AccountID(uuid4())
-        user_id = UserID(uuid4())
-
-        # Mock repository.create to return the entity as-is
-        service.repository.create = AsyncMock(side_effect=lambda e: e)
-
-        # Create API key to get a real api_key entity
-        api_key, plain_key = await service.create_api_key(
-            account_id=account_id,
-            user_id=user_id,
-            name="Test Key",
-        )
-
-        # Try to validate with modified key (keep prefix, change rest)
-        wrong_key = api_key.key_prefix + "wrong_suffix_12345678901234567890"
-
-        # Mock repository to return the api_key when prefix is looked up
-        service.repository.get_by_prefix = AsyncMock(return_value=api_key)
-
-        validated_key = await service.validate_api_key(wrong_key)
-
-        # Should fail because hash doesn't match
-        assert validated_key is None
-
-    async def test_validate_revoked_api_key(self, service):
-        """Test that revoked keys fail validation."""
-        account_id = AccountID(uuid4())
-        user_id = UserID(uuid4())
-
-        # Mock repository.create to return the entity as-is
-        service.repository.create = AsyncMock(side_effect=lambda e: e)
-
-        # Create API key
-        api_key, plain_key = await service.create_api_key(
-            account_id=account_id,
-            user_id=user_id,
-            name="Test Key",
-        )
-
-        # Revoke the key
-        api_key.revoke()
-
-        # Mock repository methods
-        service.repository.get_by_prefix = AsyncMock(return_value=api_key)
-
-        # Try to validate
-        validated_key = await service.validate_api_key(plain_key)
-
-        assert validated_key is None
-
-    async def test_validate_expired_api_key(self, service):
-        """Test that expired keys fail validation."""
-        account_id = AccountID(uuid4())
-        user_id = UserID(uuid4())
-        now = datetime.now(UTC)
-        past_date = now - timedelta(days=1)
-
-        # Mock repository.create to return the entity as-is
-        service.repository.create = AsyncMock(side_effect=lambda e: e)
-
-        # Create API key with past expiration
-        api_key, plain_key = await service.create_api_key(
-            account_id=account_id,
-            user_id=user_id,
-            name="Expired Key",
-            expires_at=past_date,
-        )
-
-        # Mock repository methods
-        service.repository.get_by_prefix = AsyncMock(return_value=api_key)
-
-        # Try to validate
-        validated_key = await service.validate_api_key(plain_key)
-
-        assert validated_key is None
 
     async def test_get_api_key_by_id(self, service):
         """Test retrieving an API key by ID."""
@@ -413,36 +294,21 @@ class TestAPIKeyService:
         service.repository.get_by_id.assert_called_once_with(api_key.id)
         service.repository.update.assert_called_once()
 
-    async def test_validate_api_key_does_not_update_last_used_at(self, service):
-        """Test that validate_api_key does not update last_used_at synchronously.
+    async def test_validate_api_key_with_user_does_not_update_last_used_at(self, service):
+        """Test that validation does not write last_used_at synchronously.
 
         The caller is responsible for checking should_update_usage() and scheduling
         a background task via record_usage_async() if needed.
         """
-        account_id = AccountID(uuid4())
-        user_id = UserID(uuid4())
-
-        # Mock repository.create to return the entity as-is
-        service.repository.create = AsyncMock(side_effect=lambda e: e)
-
-        # Create API key
-        api_key, plain_key = await service.create_api_key(account_id, user_id, "Test Key")
-
-        assert api_key.last_used_at is None
-
-        # Mock repository methods for validation
-        service.repository.get_by_prefix = AsyncMock(return_value=api_key)
+        api_key, user = _make_key_and_user()
+        service.repository.get_by_prefix_with_user = AsyncMock(
+            return_value=(api_key, user, AccountStatus.ACTIVE)
+        )
         service.repository.update = AsyncMock()
 
-        # Validate the key (should NOT record usage synchronously)
-        validated_key = await service.validate_api_key(plain_key)
+        validated_key, _ = await service.validate_api_key_with_user(VALID_PLAIN_KEY)
 
-        assert validated_key is not None
-        # last_used_at should still be None since we don't update synchronously
         assert validated_key.last_used_at is None
-
-        # Verify get_by_prefix was called but update was NOT called
-        service.repository.get_by_prefix.assert_called_once()
         service.repository.update.assert_not_called()
 
     async def test_revoke_api_key_not_found(self, service):
@@ -548,16 +414,40 @@ class TestAPIKeyService:
         service.repository.get_by_prefix_with_user = AsyncMock(return_value=None)
 
         with pytest.raises(APIKeyAuthenticationError) as exc_info:
-            await service.validate_api_key_with_user("ldr_invalid_key")
+            await service.validate_api_key_with_user(generate_api_key())
 
         assert exc_info.value.reason == APIKeyRejectReason.PREFIX_NOT_FOUND
 
-    async def test_validate_api_key_with_user_rejects_short_key(self, service):
-        """Test that a key shorter than the lookup prefix raises KEY_TOO_SHORT."""
-        with pytest.raises(APIKeyAuthenticationError) as exc_info:
-            await service.validate_api_key_with_user("ldr_short")
+    @pytest.mark.parametrize(
+        "malformed_key",
+        ["ldr_short", "ldr_valid_key_for_testing", "ldr_" + "A" * 44, "sk-not-ours"],
+    )
+    async def test_validate_api_key_with_user_rejects_malformed_key_without_lookup(
+        self, service, malformed_key
+    ):
+        """Test that keys in neither known format fail before touching the database."""
+        service.repository.get_by_prefix_with_user = AsyncMock()
 
-        assert exc_info.value.reason == APIKeyRejectReason.KEY_TOO_SHORT
+        with pytest.raises(APIKeyAuthenticationError) as exc_info:
+            await service.validate_api_key_with_user(malformed_key)
+
+        assert exc_info.value.reason == APIKeyRejectReason.MALFORMED_KEY
+        service.repository.get_by_prefix_with_user.assert_not_called()
+
+    async def test_validate_api_key_with_user_accepts_superadmin_format(self, service):
+        """Test that a key in the longer superadmin format is looked up and validated."""
+        superadmin_key = "ldr_" + "b1" * 39
+        api_key, user = _make_key_and_user(
+            key_hash=hash_api_key(superadmin_key, settings.API_KEY_SECRET)
+        )
+        service.repository.get_by_prefix_with_user = AsyncMock(
+            return_value=(api_key, user, AccountStatus.ACTIVE)
+        )
+
+        returned_key, _ = await service.validate_api_key_with_user(superadmin_key)
+
+        assert returned_key.id == api_key.id
+        service.repository.get_by_prefix_with_user.assert_called_once_with(superadmin_key[:14])
 
     async def test_validate_api_key_with_user_rejects_wrong_hash(self, service):
         """Test that a hash mismatch raises HASH_MISMATCH."""
@@ -649,6 +539,20 @@ class TestAPIKeyService:
             await service.validate_api_key_with_user(VALID_PLAIN_KEY)
 
         assert exc_info.value.reason == APIKeyRejectReason.HASH_MISMATCH
+
+    async def test_create_api_key_with_value_rejects_malformed_key(self, service):
+        """Test that a caller-supplied key must be in a known format."""
+        service.repository.create = AsyncMock(side_effect=lambda e: e)
+
+        with pytest.raises(ValueError, match="format"):
+            await service.create_api_key_with_value(
+                account_id=AccountID(uuid4()),
+                user_id=UserID(uuid4()),
+                name="Bad Key",
+                key_value="ldr_fixed_key_for_bootstrap",
+            )
+
+        service.repository.create.assert_not_called()
 
 
 class TestAPIKeyServiceShouldUpdateUsage:

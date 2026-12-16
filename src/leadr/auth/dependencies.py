@@ -11,7 +11,10 @@ from leadr.accounts.domain.user import User
 from leadr.accounts.services.dependencies import UserServiceDep
 from leadr.auth.domain.api_key import APIKey, APIKeyAuthenticationError, APIKeyRejectReason
 from leadr.auth.domain.identity import Identity
-from leadr.auth.services.api_key_crypto import API_KEY_LOOKUP_PREFIX_LENGTH, API_KEY_PREFIX
+from leadr.auth.services.api_key_crypto import (
+    API_KEY_LOOKUP_PREFIX_LENGTH,
+    is_well_formed_api_key,
+)
 from leadr.auth.services.dependencies import (
     APIKeyServiceDep,
     IdentityServiceDep,
@@ -433,9 +436,9 @@ class AuthContextDependency:
             validated_key, user = await api_key_service.validate_api_key_with_user(api_key)
         except APIKeyAuthenticationError as e:
             request.state.auth_failure = e.reason
-            # Only record values shaped like LEADR keys; the 14-char lookup prefix
-            # is not secret, but an arbitrary pasted value might be.
-            if api_key.startswith(API_KEY_PREFIX):
+            # Only record values in a known key format; the lookup prefix is not
+            # secret, but an arbitrary pasted value might be.
+            if is_well_formed_api_key(api_key):
                 request.state.api_key_prefix = api_key[:API_KEY_LOOKUP_PREFIX_LENGTH]
             suspended_detail = _SUSPENDED_DETAILS.get(e.reason)
             if suspended_detail is not None:

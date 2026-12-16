@@ -1,12 +1,40 @@
 """Cryptographic operations for API keys."""
 
 import hmac
+import re
 import secrets
 from base64 import urlsafe_b64encode
 
 API_KEY_PREFIX = "ldr_"
-API_KEY_LOOKUP_PREFIX_LENGTH = 14  # "ldr_" + 10 chars, stored unhashed for lookup
 API_KEY_BYTES = 32  # 256 bits of entropy
+
+# Storage/lookup choice, not a format rule: the first 14 characters ("ldr_" + 10)
+# are stored unhashed and indexed so a key can be found before its hash is checked.
+API_KEY_LOOKUP_PREFIX_LENGTH = 14
+
+# There are exactly two API key formats:
+# - Standard: every key minted by generate_api_key(), i.e. "ldr_" + 32 random bytes
+#   as unpadded base64url (43 characters).
+# - Superadmin: the bootstrap key supplied via SUPERADMIN_API_KEY, deliberately longer
+#   because it carries system-wide powers. The documented recipe
+#   `echo "ldr_$(openssl rand -base64 60 | tr -d '/+=\n')"` yields ~74-80 alphanumerics.
+STANDARD_API_KEY_PATTERN = re.compile(r"ldr_[A-Za-z0-9_-]{43}")
+SUPERADMIN_API_KEY_PATTERN = re.compile(r"ldr_[A-Za-z0-9]{64,128}")
+
+
+def is_standard_api_key(key: str) -> bool:
+    """Return True if key matches the standard generated key format."""
+    return STANDARD_API_KEY_PATTERN.fullmatch(key) is not None
+
+
+def is_superadmin_api_key(key: str) -> bool:
+    """Return True if key matches the longer superadmin bootstrap key format."""
+    return SUPERADMIN_API_KEY_PATTERN.fullmatch(key) is not None
+
+
+def is_well_formed_api_key(key: str) -> bool:
+    """Return True if key is in one of the two known API key formats."""
+    return is_standard_api_key(key) or is_superadmin_api_key(key)
 
 
 def generate_api_key() -> str:

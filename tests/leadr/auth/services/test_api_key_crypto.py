@@ -2,9 +2,14 @@
 
 import re
 
+import pytest
+
 from leadr.auth.services.api_key_crypto import (
     generate_api_key,
     hash_api_key,
+    is_standard_api_key,
+    is_superadmin_api_key,
+    is_well_formed_api_key,
     verify_api_key,
 )
 from leadr.config import settings
@@ -176,3 +181,66 @@ class TestAPIKeyGenerationAndVerification:
             for j, (_, other_hash) in enumerate(keys_and_hashes):
                 if i != j:
                     assert verify_api_key(key, other_hash, settings.API_KEY_SECRET) is False
+
+
+STANDARD_KEY = "ldr_" + "A" * 43
+SUPERADMIN_KEY = "ldr_" + "b1" * 39  # 78 alphanumerics, as the openssl recipe produces
+
+
+class TestAPIKeyFormats:
+    """Test suite for the two named API key formats."""
+
+    def test_generated_keys_are_standard(self):
+        """Test that every generated key matches the standard format."""
+        for _ in range(50):
+            key = generate_api_key()
+            assert is_standard_api_key(key)
+            assert not is_superadmin_api_key(key)
+
+    def test_standard_format_allows_base64url_alphabet(self):
+        """Test that '-' and '_' from base64url are accepted in standard keys."""
+        assert is_standard_api_key("ldr_" + "a-_" * 14 + "Z")
+
+    @pytest.mark.parametrize(
+        "key",
+        [
+            "ldr_" + "A" * 42,
+            "ldr_" + "A" * 44,
+            "ldr_" + "A" * 42 + "+",
+            "ldr_" + "A" * 42 + "=",
+            "LDR_" + "A" * 43,
+            "A" * 47,
+            STANDARD_KEY + "\n",
+            "",
+        ],
+    )
+    def test_rejects_non_standard_keys(self, key):
+        """Test that wrong lengths, characters or prefixes are not standard keys."""
+        assert not is_standard_api_key(key)
+
+    def test_superadmin_format_accepts_openssl_recipe_output(self):
+        """Test that the documented superadmin key recipe output is accepted."""
+        assert is_superadmin_api_key(SUPERADMIN_KEY)
+        assert not is_standard_api_key(SUPERADMIN_KEY)
+
+    @pytest.mark.parametrize(
+        "key",
+        [
+            "ldr_" + "a" * 63,
+            "ldr_" + "a" * 129,
+            "ldr_" + "a" * 70 + "-",
+            "ldr_" + "a" * 70 + "_",
+            SUPERADMIN_KEY + "\n",
+            "ldr_test_key",
+        ],
+    )
+    def test_rejects_non_superadmin_keys(self, key):
+        """Test that short, overlong or non-alphanumeric keys are not superadmin keys."""
+        assert not is_superadmin_api_key(key)
+
+    def test_well_formed_accepts_either_format_only(self):
+        """Test that well-formed means standard or superadmin, nothing else."""
+        assert is_well_formed_api_key(STANDARD_KEY)
+        assert is_well_formed_api_key(SUPERADMIN_KEY)
+        assert not is_well_formed_api_key("ldr_valid_key_for_testing")
+        assert not is_well_formed_api_key("sk-not-ours")

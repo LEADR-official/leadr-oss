@@ -9,9 +9,10 @@ from starlette.datastructures import State
 
 from leadr.auth.dependencies import AuthContextDependency
 from leadr.auth.domain.api_key import APIKeyAuthenticationError, APIKeyRejectReason
+from leadr.auth.services.api_key_crypto import generate_api_key
 from leadr.common.domain.ids import AccountID, APIKeyID, GameID, UserID
 
-ATTEMPTED_KEY = "ldr_abcdefghij_the_secret_remainder"
+ATTEMPTED_KEY = generate_api_key()
 
 
 def _admin_request() -> Mock:
@@ -147,7 +148,6 @@ class TestAuthContextDependencyInit:
     @pytest.mark.parametrize(
         "reason",
         [
-            APIKeyRejectReason.KEY_TOO_SHORT,
             APIKeyRejectReason.PREFIX_NOT_FOUND,
             APIKeyRejectReason.HASH_MISMATCH,
             APIKeyRejectReason.KEY_REVOKED,
@@ -184,18 +184,20 @@ class TestAuthContextDependencyInit:
         assert exc_info.value.detail == detail
         assert request.state.auth_failure == reason
 
-    async def test_rejected_non_ldr_value_does_not_record_prefix(self):
-        """Test that a value not shaped like a LEADR key is never written to logs."""
+    @pytest.mark.parametrize(
+        "malformed_value", ["sk-some-other-providers-secret", "ldr_pasted wrong thing entirely"]
+    )
+    async def test_malformed_value_does_not_record_prefix(self, malformed_value):
+        """Test that only values in a known key format ever have a prefix logged."""
         request = _admin_request()
 
-        with pytest.raises(HTTPException):
+        with pytest.raises(HTTPException) as exc_info:
             await _call_admin_dep(
-                request,
-                _rejecting_service(APIKeyRejectReason.PREFIX_NOT_FOUND),
-                "sk-some-other-providers-secret",
+                request, _rejecting_service(APIKeyRejectReason.MALFORMED_KEY), malformed_value
             )
 
-        assert request.state.auth_failure == APIKeyRejectReason.PREFIX_NOT_FOUND
+        assert exc_info.value.status_code == 401
+        assert request.state.auth_failure == APIKeyRejectReason.MALFORMED_KEY
         assert not hasattr(request.state, "api_key_prefix")
 
     async def test_client_auth_sets_account_id_and_game_id_on_request_state(self):

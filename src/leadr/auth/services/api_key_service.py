@@ -16,6 +16,7 @@ from leadr.auth.services.api_key_crypto import (
     API_KEY_LOOKUP_PREFIX_LENGTH,
     generate_api_key,
     hash_api_key,
+    is_well_formed_api_key,
     verify_api_key,
 )
 from leadr.auth.services.repositories import APIKeyRepository
@@ -84,7 +85,7 @@ class APIKeyService(BaseService[APIKey, APIKeyRepository]):
 
         # Extract prefix for lookup (first 10 characters including ldr_)
         # Use more characters to ensure uniqueness while keeping searchable
-        key_prefix = plain_key[:14]  # ldr_ + 10 chars
+        key_prefix = plain_key[:API_KEY_LOOKUP_PREFIX_LENGTH]
 
         # Create domain entity
         api_key = APIKey(
@@ -125,19 +126,22 @@ class APIKeyService(BaseService[APIKey, APIKeyRepository]):
         Returns:
             The created APIKey domain entity.
 
+        Raises:
+            ValueError: If key_value is not in a known API key format.
+
         Example:
             >>> api_key = await service.create_api_key_with_value(
             ...     account_id=account_id,
             ...     user_id=user_id,
             ...     name="Superadmin Key",
-            ...     key_value="ldr_fixed_key_for_bootstrap",
+            ...     key_value=settings.SUPERADMIN_API_KEY,
             ... )
         """
-        # Hash the provided key
-        key_hash = hash_api_key(key_value, settings.API_KEY_SECRET)
+        if not is_well_formed_api_key(key_value):
+            raise ValueError("API key value is not in a known API key format")
 
-        # Extract prefix for lookup
-        key_prefix = key_value[:14]  # ldr_ + 10 chars
+        key_hash = hash_api_key(key_value, settings.API_KEY_SECRET)
+        key_prefix = key_value[:API_KEY_LOOKUP_PREFIX_LENGTH]
 
         # Create domain entity
         api_key = APIKey(
@@ -151,53 +155,6 @@ class APIKeyService(BaseService[APIKey, APIKeyRepository]):
 
         # Persist to database
         return await self.repository.create(api_key)
-
-    async def validate_api_key(self, plain_key: str) -> APIKey | None:
-        """Validate an API key and return the domain entity if valid.
-
-        Performs the following checks:
-        1. Extracts prefix and looks up key in database
-        2. Verifies the hash matches
-        3. Checks if key is active (not revoked)
-        4. Checks if key is not expired
-
-        Note: This method does NOT update last_used_at. The caller should check
-        should_update_usage() and schedule record_usage_async() via background task
-        if needed.
-
-        Args:
-            plain_key: The plain API key string to validate.
-
-        Returns:
-            The APIKey domain entity if valid, None otherwise.
-
-        Example:
-            >>> api_key = await service.validate_api_key("ldr_abc123...")
-            >>> if api_key:
-            ...     print(f"Valid key for account {api_key.account_id}")
-            ... else:
-            ...     print("Invalid or expired key")
-        """
-        # Extract prefix for lookup
-        if len(plain_key) < 14:
-            return None
-
-        key_prefix = plain_key[:14]
-
-        # Look up key by prefix
-        api_key = await self.repository.get_by_prefix(key_prefix)
-        if not api_key:
-            return None
-
-        # Verify hash matches
-        if not verify_api_key(plain_key, api_key.key_hash, settings.API_KEY_SECRET):
-            return None
-
-        # Check if key is valid (active and not expired)
-        if not api_key.is_valid():
-            return None
-
-        return api_key
 
     async def validate_api_key_with_user(self, plain_key: str) -> tuple[APIKey, User]:
         """Validate an API key and return both the key and associated user.
@@ -227,8 +184,8 @@ class APIKeyService(BaseService[APIKey, APIKeyRepository]):
         Raises:
             APIKeyAuthenticationError: With the specific reject reason.
         """
-        if len(plain_key) < API_KEY_LOOKUP_PREFIX_LENGTH:
-            raise APIKeyAuthenticationError(APIKeyRejectReason.KEY_TOO_SHORT)
+        if not is_well_formed_api_key(plain_key):
+            raise APIKeyAuthenticationError(APIKeyRejectReason.MALFORMED_KEY)
 
         key_prefix = plain_key[:API_KEY_LOOKUP_PREFIX_LENGTH]
 

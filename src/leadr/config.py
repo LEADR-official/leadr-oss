@@ -22,6 +22,8 @@ from pathlib import Path
 from pydantic import Field, HttpUrl, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
+from leadr.auth.services.api_key_crypto import is_superadmin_api_key
+
 # Use current working directory so .env is loaded from where the app is run
 # This allows leadr-cloud to wrap leadr-oss while using its own .env
 PROJ_ROOT = Path.cwd()
@@ -168,7 +170,8 @@ class CommonSettings(BaseSettings):
     SUPERADMIN_API_KEY: str = Field(
         default=...,
         description=(
-            "API key for the superadmin user. Must start with 'ldr_'. "
+            "API key for the superadmin user: 'ldr_' followed by 64-128 letters or digits, "
+            "longer than standard keys because it has system-wide powers. "
             "Generate with: echo \"ldr_$(openssl rand -base64 60 | tr -d '/+=\\n')\""
         ),
     )
@@ -176,9 +179,9 @@ class CommonSettings(BaseSettings):
     @field_validator("SUPERADMIN_API_KEY")
     @classmethod
     def validate_superadmin_api_key(cls, v: str) -> str:
-        if not v or not v.startswith("ldr_"):
+        if not is_superadmin_api_key(v):
             raise ValueError(
-                "SUPERADMIN_API_KEY must be set and start with 'ldr_'. "
+                "SUPERADMIN_API_KEY must be 'ldr_' followed by 64-128 letters or digits. "
                 "Generate one with: echo \"ldr_$(openssl rand -base64 60 | tr -d '/+=\\n')\""
             )
         return v
@@ -510,8 +513,8 @@ class TestSettings(CommonSettings):
     """
 
     SUPERADMIN_API_KEY: str = Field(
-        default="ldr_test_superadmin_key_for_testing_12345678",
-        description="Test superadmin API key (must start with ldr_)",
+        default="ldr_testsuperadminkeyfortestingonly0testsuperadminkeyfortestingonly0",
+        description="Test superadmin API key ('ldr_' followed by 64-128 letters or digits)",
     )
 
 
