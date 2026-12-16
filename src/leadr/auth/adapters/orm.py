@@ -249,7 +249,7 @@ class IdentityORM(Base):
 
     # Indexes
     __table_args__ = (
-        # Composite unique index on (account_id, game_id, kind, external_key)
+        # Composite unique index on (account_id, game_id, kind, external_key), excludes soft-deleted
         Index(
             "ix_identities_unique",
             "account_id",
@@ -257,6 +257,7 @@ class IdentityORM(Base):
             "kind",
             "external_key",
             unique=True,
+            postgresql_where=text("deleted_at IS NULL"),
         ),
     )
 

@@ -5,6 +5,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 from uuid import uuid4
 
 import pytest
+from sqlalchemy.exc import IntegrityError
 
 from leadr.auth.domain.identity import Identity, IdentityKind, IdentitySession
 from leadr.auth.services.identity_service import IdentityService
@@ -186,6 +187,84 @@ class TestIdentityServiceGetOrCreate:
         assert created1 is True
         assert created2 is True
         assert result_device.id != result_steam.id
+
+    async def test_handles_race_condition_returns_existing(self, service, mock_session):
+        """IntegrityError from a concurrent insert rolls back and returns the winning identity."""
+        account_id = AccountID(uuid4())
+        game_id = GameID(uuid4())
+        mock_session.rollback = AsyncMock()
+
+        winner = Identity(
+            account_id=account_id,
+            game_id=game_id,
+            kind=IdentityKind.DEVICE,
+            external_key="dev_race",
+        )
+        # First lookup misses (race window); lookup after IntegrityError finds the winner
+        service.repository.get_by_external_key.side_effect = [None, winner]
+        service.repository.create.side_effect = IntegrityError("duplicate", {}, Exception())
+
+        identity, created = await service.get_or_create_identity(
+            account_id=account_id,
+            game_id=game_id,
+            kind=IdentityKind.DEVICE,
+            external_key="dev_race",
+        )
+
+        assert created is False
+        assert identity.id == winner.id
+        mock_session.rollback.assert_awaited_once()
+        assert service.repository.get_by_external_key.await_count == 2
+        service.repository.update.assert_not_called()
+
+    async def test_race_condition_applies_display_name(self, service, mock_session):
+        """After recovering from a race, a differing display name is still applied."""
+        account_id = AccountID(uuid4())
+        game_id = GameID(uuid4())
+        mock_session.rollback = AsyncMock()
+
+        winner = Identity(
+            account_id=account_id,
+            game_id=game_id,
+            kind=IdentityKind.DEVICE,
+            external_key="dev_race_name",
+            display_name="Old Name",
+        )
+        service.repository.get_by_external_key.side_effect = [None, winner]
+        service.repository.create.side_effect = IntegrityError("duplicate", {}, Exception())
+        service.repository.update.side_effect = lambda identity: identity
+
+        identity, created = await service.get_or_create_identity(
+            account_id=account_id,
+            game_id=game_id,
+            kind=IdentityKind.DEVICE,
+            external_key="dev_race_name",
+            display_name="New Name",
+        )
+
+        assert created is False
+        assert identity.id == winner.id
+        assert identity.display_name == "New Name"
+        service.repository.update.assert_awaited_once()
+
+    async def test_race_condition_reraises_when_not_found(self, service, mock_session):
+        """IntegrityError is re-raised if no live identity is found after rollback."""
+        account_id = AccountID(uuid4())
+        game_id = GameID(uuid4())
+        mock_session.rollback = AsyncMock()
+
+        service.repository.get_by_external_key.return_value = None
+        service.repository.create.side_effect = IntegrityError("duplicate", {}, Exception())
+
+        with pytest.raises(IntegrityError):
+            await service.get_or_create_identity(
+                account_id=account_id,
+                game_id=game_id,
+                kind=IdentityKind.DEVICE,
+                external_key="dev_race_missing",
+            )
+
+        mock_session.rollback.assert_awaited_once()
 
 
 @pytest.mark.asyncio
