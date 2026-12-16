@@ -28,6 +28,7 @@ from leadr.auth.api.client_routes import (
 from leadr.auth.api.device_routes import router as device_router
 from leadr.auth.api.identity_routes import router as identity_router
 from leadr.auth.api.identity_session_routes import router as identity_session_router
+from leadr.auth.api.whoami_routes import router as whoami_router
 from leadr.auth.bootstrap import ensure_superadmin_exists
 from leadr.auth.dependencies import require_admin_auth
 from leadr.auth.services.nonce_tasks import cleanup_expired_nonces
@@ -235,6 +236,7 @@ def create_app(
     # Admin routes - require API key authentication
     admin_router.include_router(account_router, tags=["Accounts"])
     admin_router.include_router(user_router, tags=["Users"])
+    admin_router.include_router(whoami_router, tags=["Authentication"])
     admin_router.include_router(api_key_router, tags=["API Keys"])
     admin_router.include_router(game_router, tags=["Games"])
     admin_router.include_router(board_router, tags=["Boards"])

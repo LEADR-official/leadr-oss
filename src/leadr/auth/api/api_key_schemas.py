@@ -36,7 +36,9 @@ class CreateAPIKeyResponse(BaseModel):
     key: str = Field(
         description="Plain text API key. ONLY returned at creation - save this securely!"
     )
-    prefix: str = Field(description="Key prefix for identification (first 8 characters)")
+    prefix: str = Field(
+        description="Non-secret lookup prefix for identification (first 14 characters)"
+    )
     status: APIKeyStatus = Field(description="Current status of the API key")
     expires_at: datetime | None = Field(
         default=None, description="Expiration timestamp (UTC), or null if never expires"
@@ -78,7 +80,9 @@ class APIKeyResponse(BaseModel):
     account_id: AccountID = Field(description="ID of the account this key belongs to")
     user_id: UserID = Field(description="ID of the user who owns this API key")
     name: str = Field(description="Human-readable name for the API key")
-    prefix: str = Field(description="Key prefix for identification (first 8 characters)")
+    prefix: str = Field(
+        description="Non-secret lookup prefix for identification (first 14 characters)"
+    )
     status: APIKeyStatus = Field(description="Current status (active, revoked, expired)")
     last_used_at: datetime | None = Field(
         default=None, description="Timestamp of last successful authentication (UTC)"
