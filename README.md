@@ -81,6 +81,8 @@ LEADR requires a `SUPERADMIN_API_KEY` to bootstrap the first admin user. Generat
 echo "ldr_$(openssl rand -base64 60 | tr -d '/+=\n')"
 ```
 
+The key must be `ldr_` followed by 64-128 letters and digits, which the command above produces. The server refuses to start otherwise.
+
 Set the output as `SUPERADMIN_API_KEY` in your `.env` file before starting the server.
 
 ### Local Development
@@ -93,9 +95,9 @@ Set the output as `SUPERADMIN_API_KEY` in your `.env` file before starting the s
 # Build image
 docker buildx build -t leadr-api --load .
 
-# Run locally
+# Run locally (generate SUPERADMIN_API_KEY with the command above)
 docker run -p 3000:3000 \
-  -e SUPERADMIN_API_KEY=ldr_your_secret_key \
+  -e SUPERADMIN_API_KEY="$SUPERADMIN_API_KEY" \
   leadr-api
 ```
 
